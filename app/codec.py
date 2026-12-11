@@ -230,15 +230,23 @@ class Batch:
     and the payload is read straight from the backing storage.
     """
 
-    __slots__ = ("file_start", "file_end", "_buf", "_records")
+    __slots__ = ("file_start", "file_end", "_buf", "_records", "index")
 
     def __init__(self, buf, file_start, file_end):
         self._buf = buf
         self.file_start = file_start
         self.file_end = file_end
         self._records = None
+        # Position of this batch inside its owning SegmentView.batches;
+        # assigned by the parser.  Stored on the object to avoid a parallel
+        # id->index dictionary (which would cost ~125 bytes per batch).
+        self.index = -1
 
     # -- header scalars, read straight from the backing buffer -----------
+    @property
+    def record_format(self):
+        return "v2"
+
     @property
     def base_offset(self):
         return _HEADER_PREFIX.unpack_from(self._buf, self.file_start)[0]
@@ -429,6 +437,124 @@ def control_marker(record: Record):
     coordinator_epoch = struct.unpack_from(">h", record.value, 0)[0]
     marker_type = record.value[-1]
     return version, coordinator_epoch, marker_type
+
+
+def seal_record_payload(payload, *, base_offset,
+                        compression=COMPRESSION_NONE,
+                        producer_id=NO_PRODUCER_ID,
+                        producer_epoch=NO_PRODUCER_EPOCH,
+                        base_sequence=NO_SEQUENCE,
+                        is_transactional=False, is_control=False,
+                        partition_leader_epoch=0, base_timestamp=None,
+                        max_timestamp=None, timestamp_type=0,
+                        records_count=None, last_offset_delta=None,
+                        magic=MAGIC_V2):
+    """Seal an already-encoded DefaultRecord payload into a full batch.
+
+    Used by the streaming upgrade path so callers can encode records one at
+    a time and never hold the matching :class:`Record` objects as well.
+    When *records_count* / *last_offset_delta* are omitted they cannot be
+    derived without decoding, so callers that know them must pass them.
+    """
+    if compression not in SUPPORTED_COMPRESSION:
+        raise CodecError("unsupported compression codec %d" % compression)
+    if base_timestamp is None:
+        raise CodecError("base_timestamp is required to seal a payload")
+    if records_count is None or last_offset_delta is None:
+        raise CodecError("records_count and last_offset_delta are required")
+    if max_timestamp is None:
+        max_timestamp = base_timestamp
+    if compression == COMPRESSION_GZIP:
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+            gz.write(payload)
+        payload = buf.getvalue()
+    attributes = (compression & ATTR_COMPRESSION_MASK)
+    if timestamp_type:
+        attributes |= ATTR_TIMESTAMP_TYPE_MASK
+    if is_transactional:
+        attributes |= ATTR_TRANSACTIONAL_MASK
+    if is_control:
+        attributes |= ATTR_CONTROL_MASK
+    length = HEADER_SIZE - LENGTH_DELTA + len(payload)
+    header = _pack_header_fields(
+        base_offset=base_offset, length=length,
+        leader_epoch=partition_leader_epoch, magic=magic, crc=0,
+        attributes=attributes, last_offset_delta=last_offset_delta,
+        base_timestamp=base_timestamp, max_timestamp=max_timestamp,
+        producer_id=producer_id, producer_epoch=producer_epoch,
+        base_sequence=base_sequence, records_count=records_count)
+    # Incremental CRC (header tail then payload) avoids allocating a
+    # header+payload concatenation the size of a whole 8 MiB batch.
+    crc = crc32c(header[21:])
+    crc = crc32c(payload, crc)
+    header = _pack_header_fields(
+        base_offset=base_offset, length=length,
+        leader_epoch=partition_leader_epoch, magic=magic, crc=crc,
+        attributes=attributes, last_offset_delta=last_offset_delta,
+        base_timestamp=base_timestamp, max_timestamp=max_timestamp,
+        producer_id=producer_id, producer_epoch=producer_epoch,
+        base_sequence=base_sequence, records_count=records_count)
+    return header + payload
+
+
+def seal_record_to_stream(out, payload, *, base_offset,
+                          compression=COMPRESSION_NONE,
+                          producer_id=NO_PRODUCER_ID,
+                          producer_epoch=NO_PRODUCER_EPOCH,
+                          base_sequence=NO_SEQUENCE,
+                          is_transactional=False, is_control=False,
+                          partition_leader_epoch=0, base_timestamp=None,
+                          max_timestamp=None, timestamp_type=0,
+                          records_count=None, last_offset_delta=None,
+                          magic=MAGIC_V2):
+    """Seal *payload* and write header/payload to buffered writer *out*.
+
+    The CRC is accumulated incrementally (header tail then payload) and the
+    two pieces are written separately, so no header+payload concatenation
+    the size of a whole 8 MiB batch is ever materialized.  Returns the
+    number of bytes written.
+    """
+    if compression not in SUPPORTED_COMPRESSION:
+        raise CodecError("unsupported compression codec %d" % compression)
+    if base_timestamp is None:
+        raise CodecError("base_timestamp is required to seal a payload")
+    if records_count is None or last_offset_delta is None:
+        raise CodecError("records_count and last_offset_delta are required")
+    if max_timestamp is None:
+        max_timestamp = base_timestamp
+    if compression == COMPRESSION_GZIP:
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+            gz.write(payload)
+        payload = buf.getvalue()
+    attributes = (compression & ATTR_COMPRESSION_MASK)
+    if timestamp_type:
+        attributes |= ATTR_TIMESTAMP_TYPE_MASK
+    if is_transactional:
+        attributes |= ATTR_TRANSACTIONAL_MASK
+    if is_control:
+        attributes |= ATTR_CONTROL_MASK
+    length = HEADER_SIZE - LENGTH_DELTA + len(payload)
+    header = _pack_header_fields(
+        base_offset=base_offset, length=length,
+        leader_epoch=partition_leader_epoch, magic=magic, crc=0,
+        attributes=attributes, last_offset_delta=last_offset_delta,
+        base_timestamp=base_timestamp, max_timestamp=max_timestamp,
+        producer_id=producer_id, producer_epoch=producer_epoch,
+        base_sequence=base_sequence, records_count=records_count)
+    crc = crc32c(header[21:])
+    crc = crc32c(payload, crc)
+    header = _pack_header_fields(
+        base_offset=base_offset, length=length,
+        leader_epoch=partition_leader_epoch, magic=magic, crc=crc,
+        attributes=attributes, last_offset_delta=last_offset_delta,
+        base_timestamp=base_timestamp, max_timestamp=max_timestamp,
+        producer_id=producer_id, producer_epoch=producer_epoch,
+        base_sequence=base_sequence, records_count=records_count)
+    out.write(header)
+    out.write(payload)
+    return len(header) + len(payload)
 
 
 def build_batch(records, *, base_offset=None, compression=COMPRESSION_NONE,

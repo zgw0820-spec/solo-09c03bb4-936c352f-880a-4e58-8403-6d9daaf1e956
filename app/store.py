@@ -15,22 +15,29 @@ import uuid
 
 from .segment import SegmentView
 from .compaction import plan_compaction
+from .upgrade import upgrade_segment
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 
 
 class Job:
-    def __init__(self, job_id, mount_id, group_id, upper_bound):
+    def __init__(self, job_id, mount_id, group_id, upper_bound,
+                 kind="compaction"):
         self.id = job_id
         self.mount_id = mount_id
         self.group_id = group_id
         self.upper_bound = upper_bound
+        self.kind = kind
         self.status = "RUNNING"
         self.created_at = time.time()
         self.path = None
         self.size = 0
         self.plan = None
         self.error = None
+        # Upgrade jobs publish a new pure-v2 mount that reuses the source
+        # group offsets.
+        self.upgrade_mount_id = None
+        self.upgrade_stats = None
 
     def to_dict(self):
         return {
@@ -38,11 +45,14 @@ class Job:
             "mount_id": self.mount_id,
             "group_id": self.group_id,
             "upper_bound": self.upper_bound,
+            "kind": self.kind,
             "status": self.status,
             "created_at": self.created_at,
             "size": self.size,
             "plan": self.plan,
             "error": self.error,
+            "upgrade_mount_id": self.upgrade_mount_id,
+            "upgrade_stats": self.upgrade_stats,
             "download_url": "/api/jobs/%s/download" % self.id,
         }
 
@@ -184,6 +194,61 @@ class Store:
             stats = plan.write_export(out_path)
             job.path = out_path
             job.size = stats["output_bytes"]
+            job.status = "DONE"
+        except Exception as exc:  # keep process alive; record failure
+            job.status = "FAILED"
+            job.error = str(exc)
+
+    # ------------------------------------------------------------------
+    def all_group_offsets(self, mount):
+        """Every consumer group unread offset registered on *mount*."""
+        with self._lock:
+            return list(mount.groups.values())
+
+    def create_upgrade_job(self, mount_id, group_id):
+        """Upgrade a mixed/legacy segment to pure magic=2.
+
+        Every registered consumer group offset is treated as a boundary
+        that synthesized batches must not straddle.  On success the
+        exported segment is mounted as a new partition whose group offsets
+        are copied from the source; the source mount stays untouched.
+        """
+        with self._lock:
+            mount = self._mounts.get(mount_id)
+            if mount is None:
+                raise KeyError(mount_id)
+            if mount.view.fatal is not None:
+                raise ValueError(
+                    "segment has a fatal parse error (%s); refusing to "
+                    "upgrade" % mount.view.fatal["reason"])
+            if not getattr(mount.view, "has_legacy", False):
+                raise ValueError(
+                    "segment contains no magic=1 legacy entries; nothing "
+                    "to upgrade")
+            boundaries = self.all_group_offsets(mount)
+            job_id = "j-%s" % uuid.uuid4().hex[:12]
+            job = Job(job_id, mount_id, group_id,
+                      min(boundaries) if boundaries else None,
+                      kind="upgrade")
+            self._jobs[job_id] = job
+            self._run_upgrade_job(job, mount, boundaries)
+            return job
+
+    def _run_upgrade_job(self, job, mount, group_offsets):
+        try:
+            out_path = os.path.join(self.job_dir, job.id + ".log")
+            stats = upgrade_segment(mount.view, out_path, group_offsets)
+            job.path = out_path
+            job.size = stats["output_bytes"]
+            job.upgrade_stats = stats
+            # Publish the upgraded partition; offsets follow the source.
+            new_id = mount.id + "-upgraded"
+            upgraded = self.mount_from_path(
+                out_path, mount.original_name + ".upgraded.log",
+                mount_id=new_id)
+            with self._lock:
+                upgraded.groups = dict(mount.groups)
+            job.upgrade_mount_id = upgraded.id
             job.status = "DONE"
         except Exception as exc:  # keep process alive; record failure
             job.status = "FAILED"

@@ -13,6 +13,7 @@ from .codec import (build_batch, make_control_record, Record,
                     CONTROL_ABORT, CONTROL_COMMIT,
                     NO_PRODUCER_ID, NO_PRODUCER_EPOCH, NO_SEQUENCE,
                     expected_crc, HEADER_SIZE)
+from .legacy import (build_legacy_plain, build_legacy_wrapper)
 
 TS = 1_700_000_000_000
 
@@ -134,6 +135,79 @@ def build_empty_txn_segment():
 
 
 # ---------------------------------------------------------------------------
+# Mixed magic=1 / magic=2 segments (format upgrade scenario)
+# ---------------------------------------------------------------------------
+
+def _legacy_inner_blob(records, start_offset, timestamp_type=0):
+    """Serialize plain legacy entries with *relative* offsets 0..n-1."""
+    blob = bytearray()
+    for idx, r in enumerate(records):
+        blob += build_legacy_plain(
+            start_offset + idx, r.timestamp, r.key, r.value,
+            timestamp_type=timestamp_type)
+    # Rewrite the offset fields to relative offsets for inner entries.
+    pos = 0
+    for idx in range(len(records)):
+        struct.pack_into(">q", blob, pos, idx)
+        msg_size = struct.unpack_from(">i", blob, pos + 8)[0]
+        pos += 12 + msg_size
+    return bytes(blob)
+
+
+def build_mixed_legacy_segment():
+    """A legal mixed segment: plain + gzip legacy prefix, then v2 batches.
+
+    Offsets 0..6 are magic=1 (two plain messages, then a gzip wrapper with
+    three inner messages); magic=2 batches continue at offset 7.
+    """
+    parts = []
+    # Plain uncompressed magic=1 messages at offsets 0 and 1.
+    parts.append(build_legacy_plain(0, TS + 0, b"color", b"old-blue"))
+    parts.append(build_legacy_plain(1, TS + 1, b"shape", b"old-square",
+                                   timestamp_type=1))
+    # Gzip wrapper whose three inner messages take absolute offsets 2..4
+    # (outer offset is the last inner entry's absolute offset).
+    inner_recs = [
+        Record(2, TS + 2, b"color", b"green"),
+        Record(3, TS + 3, b"taste", b"sour"),
+        Record(4, TS + 4, b"shape", b"circle"),
+    ]
+    blob = _legacy_inner_blob(inner_recs, 2)
+    parts.append(build_legacy_wrapper(blob, outer_offset=4,
+                                      outer_timestamp=TS + 4))
+    # More plain legacy messages at 5 and 6, then magic=2 from 7 onward.
+    parts.append(build_legacy_plain(5, TS + 5, b"order", b"legacy-5"))
+    parts.append(build_legacy_plain(6, TS + 6, b"temp", b"legacy-6"))
+    # Magic=2 tail: ordinary non-transactional plus a committed transaction.
+    parts.append(data_batch([
+        rec(7, "color", "red"),
+        rec(8, "shape", "star"),
+    ]))
+    parts.append(data_batch([
+        rec(9, "order", "txn-9"),
+    ], producer_id=100, producer_epoch=0, base_sequence=0,
+        transactional=True, compression=COMPRESSION_GZIP))
+    parts.append(marker_batch(10, 100, 0, CONTROL_COMMIT))
+    return b"".join(parts)
+
+
+def build_legacy_only_segment():
+    """A pure magic=1 segment (plain + gzip wrapper) for upgrade tests."""
+    parts = [
+        build_legacy_plain(0, TS + 0, b"a", b"1"),
+        build_legacy_plain(1, TS + 1, b"b", b"2"),
+    ]
+    inner = _legacy_inner_blob([
+        Record(2, TS + 2, b"a", b"3"),
+        Record(3, TS + 3, b"c", b"4"),
+    ], 2)
+    parts.append(build_legacy_wrapper(inner, outer_offset=3,
+                                      outer_timestamp=TS + 3))
+    parts.append(build_legacy_plain(4, TS + 4, b"d", b"5"))
+    return b"".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Corruption builders
 # ---------------------------------------------------------------------------
 
@@ -146,9 +220,10 @@ def _flip_crc(segment):
 def build_bad_magic_segment():
     good = build_good_segment()
     # Header layout: baseOffset 0-7, batchLength 8-11,
-    # partitionLeaderEpoch 12-15, magic byte 16.
+    # partitionLeaderEpoch 12-15, magic byte 16.  Magic 0 is neither the
+    # supported legacy value (1) nor the v2 value (2).
     raw = bytearray(good)
-    raw[16] = 1
+    raw[16] = 0
     return bytes(raw)
 
 
@@ -225,6 +300,54 @@ def build_gzip_bad_segment():
     return bytes(raw)
 
 
+# ---------------------------------------------------------------------------
+# Legacy (magic=1) corruption builders
+# ---------------------------------------------------------------------------
+
+def build_legacy_after_v2_segment():
+    """A v2 batch followed by a legacy message: the boundary is illegal."""
+    head = data_batch([rec(0, "color", "blue")])
+    tail = build_legacy_plain(1, TS + 1, b"shape", b"late-legacy")
+    return head + tail
+
+
+def build_legacy_offset_mismatch_segment():
+    """A gzip wrapper whose inner relative offsets are not 0..n-1."""
+    parts = [build_legacy_plain(0, TS + 0, b"a", b"1")]
+    blob = bytearray(_legacy_inner_blob([
+        Record(1, TS + 1, b"b", b"2"),
+        Record(2, TS + 2, b"c", b"3"),
+    ], 1))
+    # Corrupt the second inner entry's relative offset (1 -> 5).  CRCs of
+    # the inner messages do not cover the offset field, so the failure is
+    # specifically the inner/outer offset mismatch.
+    first_msg_size = struct.unpack_from(">i", blob, 8)[0]
+    struct.pack_into(">q", blob, 12 + first_msg_size, 5)
+    parts.append(build_legacy_wrapper(bytes(blob), outer_offset=2,
+                                      outer_timestamp=TS + 2))
+    return b"".join(parts)
+
+
+def build_legacy_truncated_segment():
+    """A legacy prefix whose trailing magic=1 entry is cut mid-header.
+
+    The truncation happens while only legacy entries have been seen, so
+    the failure is a truncated tail rather than an out-of-order legacy
+    message.
+    """
+    good = build_legacy_only_segment()
+    # Append 20 of the 30 legacy prefix bytes (a full entry would follow).
+    partial = bytearray(build_legacy_plain(5, TS + 5, b"x", b"y"))
+    return good + bytes(partial[:20])
+
+
+def build_legacy_bad_crc_segment():
+    """A legacy plain message whose CRC32 does not match its content."""
+    raw = bytearray(build_legacy_plain(0, TS + 0, b"a", b"1"))
+    raw[12] ^= 0xFF  # byte 12 is the first CRC32 byte
+    return bytes(raw)
+
+
 SAMPLES = [
     ("good-interleaved", "交错事务与墓碑（合法）",
      "提交/中止/未决事务、epoch 顶替、gzip、墓碑全部交错的合法段",
@@ -232,8 +355,15 @@ SAMPLES = [
     ("empty-txn", "空事务样本（合法）",
      "压实后事务数据全部作废时，COMMIT 标记须随数据一同删除",
      build_empty_txn_segment),
+    ("mixed-legacy-v2", "混合 magic=1/2 段（合法）",
+     "段首为旧 magic=1 消息（无压缩+gzip 包装），后半截为 magic=2 批次，"
+     "可挂载、可升级导出为纯 v2 段",
+     build_mixed_legacy_segment),
+    ("legacy-only", "纯 magic=1 旧消息段（合法）",
+     "全部为旧格式消息（无压缩与 gzip 包装），升级后得到纯 v2 段",
+     build_legacy_only_segment),
     ("bad-magic", "坏魔数",
-     "首个批次 magic 被改成 1，工作bench仅支持 magic=2",
+     "首个批次 magic 被改成 0，工作台仅支持 magic=1（旧消息）与 magic=2",
      build_bad_magic_segment),
     ("bad-crc", "CRC32C 失配",
      "第二个批次内容被篡改但 CRC 未更新",
@@ -253,6 +383,18 @@ SAMPLES = [
     ("bad-gzip", "gzip 载荷损坏",
      "CRC 正确但 gzip 解压失败",
      build_gzip_bad_segment),
+    ("legacy-after-v2", "旧消息出现在 v2 批之后",
+     "magic=1 消息出现在 magic=2 批次之后，混合段边界非法",
+     build_legacy_after_v2_segment),
+    ("legacy-offset-mismatch", "旧包装内外位移对不上",
+     "gzip 包装内第二条消息的相对位移不是连续序列，内外位移矛盾",
+     build_legacy_offset_mismatch_segment),
+    ("legacy-truncated", "旧消息断尾",
+     "段尾的 magic=1 消息只写入部分头部字节",
+     build_legacy_truncated_segment),
+    ("legacy-bad-crc", "旧消息 CRC32 失配",
+     "magic=1 消息的 CRC32 与内容不符",
+     build_legacy_bad_crc_segment),
 ]
 
 

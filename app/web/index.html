@@ -123,7 +123,7 @@ input[type="number"] { width: 130px; }
 <body>
 <header>
   <h1>Kafka magic=2 日志段工作台</h1>
-  <span class="sub">仅支持无压缩 / gzip（单批 ≤ 8 MiB），记录须带非空键</span>
+  <span class="sub">支持 magic=1 旧消息混合段挂载与升级；无压缩 / gzip（单批 ≤ 8 MiB），记录须带非空键</span>
   <span class="health" id="health">连接中…</span>
 </header>
 <main>
@@ -192,8 +192,14 @@ input[type="number"] { width: 130px; }
       <div class="row" style="margin-bottom:10px">
         <button class="primary" id="planBtn">生成压实计划（预览）</button>
         <button class="primary" id="compactBtn">导出压实 .log</button>
+        <button class="primary" id="upgradeBtn">升级为纯 magic=2 .log</button>
         <button id="refreshJobsBtn">刷新作业</button>
       </div>
+      <p class="muted" style="font-size:12px;margin:0 0 10px">
+        含 magic=1 旧消息的段须先升级再压实；升级时 v2 批逐字节保留，
+        gzip 包装各转一个 v2 批，连续无压缩旧消息合并为最少批次，
+        且合成批不会跨越任何消费组待读位移。
+      </p>
       <div id="planView"></div>
       <div id="jobsView"></div>
     </section>
@@ -348,10 +354,12 @@ async function renderOverview() {
   $("overview").innerHTML = renderFatal(s) + renderWarnings(s) + `
     <div class="stat-grid">
       <div class="stat"><div class="n">${fmtBytes(s.file_size)}</div><div class="l">段大小（已解析 ${fmtBytes(s.parsed_bytes)}）</div></div>
-      <div class="stat"><div class="n">${s.batch_count}</div><div class="l">完整解析批数</div></div>
+      <div class="stat"><div class="n">${s.batch_count}</div><div class="l">完整解析批数（旧格式 ${s.legacy_batch_count ?? 0}）</div></div>
       <div class="stat"><div class="n">${s.next_offset}</div><div class="l">下一可用偏移</div></div>
       <div class="stat"><div class="n">${s.transaction_count}</div><div class="l">事务组数</div></div>
     </div>
+    ${s.mixed_format ? '<div class="warn-box" style="margin-top:10px">该段为 <b>magic=1 / magic=2 混合段</b>：旧消息按非事务数据展示，'
+      + '可查看批次与已提交键值；压实前请先执行格式升级。</div>' : ""}
     <p class="muted" style="margin-top:10px;font-size:12px">
       可见性规则：同生产者仅同 epoch 的 COMMIT 可见；更高 epoch 顶替旧 epoch；
       ABORT 与未决事务的记录不出现在已提交键值中。
@@ -364,13 +372,17 @@ async function renderBatches() {
     return;
   }
   $("batchView").innerHTML = `<div class="table-wrap"><table>
-    <tr><th>批号</th><th>偏移区间</th><th>压缩</th><th>类型</th>
+    <tr><th>批号</th><th>格式</th><th>偏移区间</th><th>压缩</th><th>类型</th>
       <th>生产者 / epoch / seq</th><th>状态 / 告警</th><th>记录</th></tr>
     ${data.batches.map(b => `<tr>
       <td class="mono">${b.index}</td>
+      <td>${b.record_format === "v1"
+          ? '<span class="badge warn">magic=1</span>'
+          : '<span class="badge good">magic=2</span>'}</td>
       <td class="mono">${b.base_offset}–${b.last_offset}<br>
         <span class="tag">字节 ${b.file_start}–${b.file_end} (${fmtBytes(b.size_bytes)})</span></td>
-      <td>${esc(b.compression)}</td>
+      <td>${esc(b.compression)}${b.record_format === "v1"
+          ? `<br><span class="tag">ts类型 ${b.timestamp_type}</span>` : ""}</td>
       <td>${b.is_control ? '<span class="badge CONTROL">控制批</span>'
           : b.is_transactional ? "事务数据" : "普通"}</td>
       <td class="mono">${b.producer_id}<br><span class="tag">ep ${b.producer_epoch} / seq ${b.base_sequence}</span></td>
@@ -493,6 +505,18 @@ $("compactBtn").onclick = async () => {
     await renderJobs();
   } catch (e) { toast(e.message, "err"); }
 };
+$("upgradeBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  const group = $("groupInput").value.trim() || "default";
+  try {
+    const job = await api(`/api/mounts/${currentMount}/upgrade`,
+      {method: "POST", body: JSON.stringify({group})});
+    toast("升级作业已完成，新分区：" + (job.upgrade_mount_id || job.id));
+    await renderJobs();
+    await refreshMounts();
+    if (job.upgrade_mount_id) selectMount(job.upgrade_mount_id);
+  } catch (e) { toast(e.message, "err"); }
+};
 async function renderJobs() {
   const data = await api("/api/jobs");
   if (!data.jobs.length) {
@@ -500,14 +524,18 @@ async function renderJobs() {
     return;
   }
   $("jobsView").innerHTML = `<div class="table-wrap" style="margin-top:10px"><table>
-    <tr><th>作业</th><th>分区</th><th>组</th><th>上界</th><th>状态</th>
+    <tr><th>作业</th><th>类型</th><th>分区</th><th>组</th><th>上界</th><th>状态</th>
       <th>大小</th><th>下载</th></tr>
     ${data.jobs.map(j => `<tr>
       <td class="mono">${esc(j.id)}</td>
+      <td>${j.kind === "upgrade"
+        ? '<span class="badge warn">升级</span>'
+        : '<span class="badge good">压实</span>'}</td>
       <td class="mono">${esc(j.mount_id)}</td>
       <td>${esc(j.group_id)}</td>
-      <td class="mono">${j.upper_bound}</td>
-      <td>${badge(j.status)}${j.error ? `<div class="tag" style="color:var(--bad)">${esc(j.error)}</div>` : ""}</td>
+      <td class="mono">${j.upper_bound ?? "-"}</td>
+      <td>${badge(j.status)}${j.error ? `<div class="tag" style="color:var(--bad)">${esc(j.error)}</div>` : ""}
+        ${j.upgrade_mount_id ? `<div class="tag">新分区 ${esc(j.upgrade_mount_id)}</div>` : ""}</td>
       <td>${j.size ? fmtBytes(j.size) : "-"}</td>
       <td>${j.status === "DONE"
         ? `<a href="${esc(j.download_url)}" download>下载 .log（支持 Range 续传）</a>`

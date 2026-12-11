@@ -9,8 +9,9 @@ import argparse
 import json
 import sys
 
-from .segment import open_segment
+from .segment import open_segment, SegmentError
 from .compaction import plan_compaction
+from .upgrade import upgrade_segment
 
 
 def _print_summary(view):
@@ -45,13 +46,42 @@ def main(argv=None):
     compact_p.add_argument("output")
     compact_p.add_argument("--unread-offset", type=int, required=True)
 
+    upgrade_p = sub.add_parser(
+        "upgrade",
+        help="upgrade a mixed magic=1/2 segment to pure magic=2")
+    upgrade_p.add_argument("segment")
+    upgrade_p.add_argument("output")
+    upgrade_p.add_argument(
+        "--unread-offset", type=int, action="append", default=[],
+        help="consumer group unread offset; repeatable. No synthesized "
+             "batch will straddle any of these offsets.")
+
     args = parser.parse_args(argv)
     view = open_segment(args.segment)
     try:
         if args.command == "inspect":
             return _print_summary(view)
 
-        plan = plan_compaction(view, args.unread_offset).build()
+        if args.command == "upgrade":
+            try:
+                stats = upgrade_segment(
+                    view, args.output,
+                    group_offsets=args.unread_offset)
+            except SegmentError as exc:
+                print("upgrade refused (%s): %s"
+                      % (exc.reason, exc.message), file=sys.stderr)
+                return 2
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            print("\nWrote %s (%d bytes)" % (args.output,
+                                             stats["output_bytes"]))
+            return 0
+
+        try:
+            plan = plan_compaction(view, args.unread_offset).build()
+        except SegmentError as exc:
+            print("compaction refused (%s): %s"
+                  % (exc.reason, exc.message), file=sys.stderr)
+            return 2
         print(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
         stats = plan.write_export(args.output)
         print("\nWrote %s (%d bytes)" % (args.output,

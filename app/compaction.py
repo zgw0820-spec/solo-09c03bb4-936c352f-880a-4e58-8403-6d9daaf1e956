@@ -21,7 +21,7 @@ Safety rules implemented here:
 import os
 
 from .codec import build_batch
-from .segment import SegmentView, SegmentError
+from .segment import SegmentView, SegmentError, REASON_LEGACY_REQUIRES_UPGRADE
 
 
 class CompactionPlan:
@@ -310,6 +310,11 @@ def plan_compaction(view, earliest_unread):
         raise SegmentError(view.fatal["reason"],
                            "cannot compact a segment with a fatal parse "
                            "error", position=view.fatal.get("position"))
+    if getattr(view, "has_legacy", False):
+        raise SegmentError(
+            REASON_LEGACY_REQUIRES_UPGRADE,
+            "segment still contains magic=1 legacy entries; run the "
+            "format upgrade to pure magic=2 before compaction")
     if earliest_unread < 0:
         raise ValueError("earliest unread offset must be >= 0")
     return CompactionPlan(view, earliest_unread).build()

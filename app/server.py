@@ -15,7 +15,7 @@ from urllib.parse import urlparse, parse_qs
 from .samples import generate_all
 from .store import Store, MAX_UPLOAD_BYTES
 from .compaction import plan_compaction
-from .segment import SegmentView
+from .segment import SegmentView, SegmentError
 from .codec import control_marker, CONTROL_COMMIT, CONTROL_ABORT
 
 DATA_DIR = os.environ.get("WORKBENCH_DATA", "/data")
@@ -85,6 +85,7 @@ def batch_to_dict(view, batch):
         control_error = str(exc)
     return {
         "index": view.batch_index(batch),
+        "record_format": getattr(batch, "record_format", "v2"),
         "base_offset": batch.base_offset,
         "last_offset": batch.last_offset,
         "offset_delta": batch.last_offset_delta,
@@ -106,6 +107,7 @@ def batch_to_dict(view, batch):
         "records_count": batch.records_count,
         "base_timestamp": batch.base_timestamp,
         "max_timestamp": batch.max_timestamp,
+        "timestamp_type": getattr(batch, "timestamp_type", 0),
         "state": view.batch_state(batch),
         "warnings": view.warning_reasons_for(batch),
         "records": records,
@@ -231,6 +233,9 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/mounts/") and \
                     path.endswith("/compact"):
                 return self._handle_compact(path)
+            if path.startswith("/api/mounts/") and \
+                    path.endswith("/upgrade"):
+                return self._handle_upgrade(path)
             return self.error_response(HTTPStatus.NOT_FOUND,
                                        "unknown endpoint %s" % path)
         except ValueError as exc:
@@ -317,7 +322,12 @@ class Handler(BaseHTTPRequestHandler):
                     HTTPStatus.CONFLICT,
                     "segment has fatal parse error",
                     fatal=view.fatal)
-            plan = plan_compaction(view, offset)
+            try:
+                plan = plan_compaction(view, offset)
+            except SegmentError as exc:
+                return self.error_response(
+                    HTTPStatus.CONFLICT, exc.message,
+                    reason=exc.reason)
             return self.json_response(plan.to_dict())
         raise KeyError(sub)
 
@@ -342,9 +352,27 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_json() if \
             int(self.headers.get("Content-Length", 0)) > 0 else {}
         group = body.get("group", "default")
-        job = self.server.store.create_compaction_job(mount_id, group)
+        try:
+            job = self.server.store.create_compaction_job(mount_id, group)
+        except ValueError as exc:
+            return self.error_response(HTTPStatus.CONFLICT, str(exc))
         return self.json_response(job.to_dict(),
                                   HTTPStatus.CREATED)
+
+    def _handle_upgrade(self, path):
+        parts = [p for p in path.split("/") if p]
+        mount_id = parts[2]
+        body = self.read_json() if \
+            int(self.headers.get("Content-Length", 0)) > 0 else {}
+        group = body.get("group", "default")
+        try:
+            job = self.server.store.create_upgrade_job(mount_id, group)
+        except ValueError as exc:
+            return self.error_response(HTTPStatus.CONFLICT, str(exc))
+        if job.status == "FAILED":
+            return self.error_response(HTTPStatus.CONFLICT,
+                                       job.error or "upgrade failed")
+        return self.json_response(job.to_dict(), HTTPStatus.CREATED)
 
     def _route_job_get(self, path):
         parts = [p for p in path.split("/") if p]
@@ -387,8 +415,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Disposition",
-                         'attachment; filename="%s-compacted.log"'
-                         % job.mount_id)
+                         'attachment; filename="%s-%s.log"'
+                         % (job.mount_id,
+                            "upgraded" if job.kind == "upgrade"
+                            else "compacted"))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         if status == HTTPStatus.PARTIAL_CONTENT:
